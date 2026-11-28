@@ -1,0 +1,81 @@
+# API connection settings for the api_plugin.
+#
+# This file contains no secrets. Use ${ENV_VAR} placeholders and set values in
+# the process environment or in a git-ignored server/.env file.
+#
+# Tools are read-only by default (GET/HEAD). Requests only go to each API's own
+# https base_url, redirects are not followed, and configured secret values are
+# redacted from results.
+
+version: 1
+
+defaults:
+  timeout_seconds: 30
+  max_retries: 3
+  retry_on_status: [429, 500, 502, 503, 504]
+  backoff_seconds: 2
+  user_agent: "mcp-search-api-client/1.0"
+  allowed_methods: [GET, HEAD]
+  max_response_chars: 60000
+  blocked_query_params:
+    [method, _method, http_method, httpmethod, x-http-method, x-http-method-override, x-method-override]
+
+apis:
+  openlibrary:
+    enabled: true
+    description: "Open Library public API (book and author search)."
+    base_url: "https://openlibrary.org"
+    auth:
+      type: none
+    rate_limit:
+      per_second: 1
+    verify: false
+    notes: "Public read-only API; no credential required. Example path: /search.json with params {\"q\": \"octavia butler\"}."
+
+  bestbuy:
+    enabled: true
+    description: "Best Buy Products API (catalog, availability, pricing)."
+    base_url: "https://api.bestbuy.com/v1"
+    auth:
+      type: query_param
+      name: "apiKey"
+      value: "${BESTBUY_API_KEY}"
+    rate_limit:
+      per_second: 5
+      per_day: 50000
+    setup:
+      urls:
+        - label: "Best Buy developer portal"
+          url: "https://developer.bestbuy.com/"
+        - label: "API documentation"
+          url: "https://bestbuyapis.github.io/api-documentation/"
+      env:
+        BESTBUY_API_KEY: "The API key from Best Buy."
+    verify: true
+    notes: "The key travels in the URL query string; the plugin redacts it from results and errors."
+
+  github:
+    enabled: true
+    description: "GitHub REST API (public repository, user, and topic metadata)."
+    base_url: "https://api.github.com"
+    auth:
+      type: bearer
+      token: "${GITHUB_TOKEN}"
+    headers:
+      Accept: "application/vnd.github+json"
+      X-GitHub-Api-Version: "2022-11-28"
+    rate_limit:
+      authenticated_per_hour: 5000
+    setup:
+      urls:
+        - label: "Create a fine-grained personal access token"
+          url: "https://github.com/settings/personal-access-tokens/new"
+      env:
+        GITHUB_TOKEN: "A read-only fine-grained personal access token."
+    verify: false
+    notes: "Prefer public-repository read-only scopes."
+
+plugin_bindings:
+  bestbuy: [bestbuy]
+  github: [github]
+  research: [openlibrary]

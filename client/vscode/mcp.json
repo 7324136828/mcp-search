@@ -1,0 +1,12 @@
+{
+  "servers": {
+    "mcp-search": {
+      "type": "stdio",
+      "command": "${workspaceFolder}/server/target/release/mcp-search-server.exe",
+      "args": [
+        "--transport",
+        "stdio"
+      ]
+    }
+  }
+}

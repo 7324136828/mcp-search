@@ -1,0 +1,10 @@
+# Example Codex MCP configuration. Replace <MCP_SEARCH_DIR> with the absolute
+# path to this mcp-search checkout, then merge into ~/.codex/config.toml or a
+# trusted project's .codex/config.toml. Build the server first with build.bat
+# (or build.sh) so server/target/release/mcp-search-server.exe exists.
+
+[mcp_servers.mcp-search]
+command = "<MCP_SEARCH_DIR>/server/target/release/mcp-search-server.exe"
+args = ["--transport", "stdio"]
+cwd = "<MCP_SEARCH_DIR>/server"
+startup_timeout_sec = 20

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "mcp-search": {
+      "url": "http://127.0.0.1:8152/mcp",
+      "transport": "http"
+    }
+  }
+}

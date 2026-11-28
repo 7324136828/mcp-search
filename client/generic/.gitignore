@@ -1,0 +1,17 @@
+# Session-related data (state + MCP interaction logs)
+sessions/
+
+# Legacy state file (migrated into sessions/ automatically)
+.session_state.json
+
+# Rust build output
+target/
+
+# Python artifacts
+__pycache__/
+*.pyc
+
+# Local context/environment state
+context.md
+context.json
+.env

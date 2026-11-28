@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "mcp-search": {
+      "command": "${CLAUDE_PROJECT_DIR}/server/target/release/mcp-search-server.exe",
+      "args": [
+        "--transport",
+        "stdio"
+      ]
+    }
+  }
+}

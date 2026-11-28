@@ -218,3 +218,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# mcp-search local runtime/state
+sessions/
+*.local.json
+.devin/mcp_config.local.json
+.codex/config.local.toml
+server/.env

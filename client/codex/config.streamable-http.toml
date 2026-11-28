@@ -1,0 +1,9 @@
+# Example Codex Streamable HTTP MCP configuration. Start the server first with:
+#   server.bat streamable-http
+# (run from the repository root; server.sh streamable-http on Unix)
+# Then merge this table into ~/.codex/config.toml or a trusted project's
+# .codex/config.toml.
+
+[mcp_servers.mcp-search]
+url = "http://127.0.0.1:8152/mcp"
+startup_timeout_sec = 20
