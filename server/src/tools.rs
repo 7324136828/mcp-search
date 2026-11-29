@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 
 use crate::api_plugin::{ApiClient, ApiPluginState, ApiToolDef};
 use crate::artifacts;
-use crate::browser::BrowserManager;
+use crate::browser::{not_found, BrowserManager, NO_ACTIVE_SESSION};
 use crate::interact::{self, Program, Step};
 use crate::snippets;
 
@@ -28,9 +28,118 @@ pub struct Shared {
     pub api: ApiPluginState,
 }
 
+/// A session this connection opened. The uid tells it apart from a later session
+/// that reuses the same id after this one was closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owned {
+    pub id: String,
+    pub uid: u64,
+}
+
+/// What a connection's calls target when they omit `session_id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DefaultSession {
+    /// The connection has not opened a session, and has not closed the shared
+    /// default, so it falls back to the manager's shared default (see
+    /// `BrowserManager`). This keeps a fresh client, such as one CLI process, able
+    /// to pick up a tab another client opened.
+    #[default]
+    Shared,
+    /// The connection owns its default: the sessions it opened and that are still
+    /// open, oldest first; the last one is the default. Empty means none. An
+    /// omitted `session_id` never reaches a tab this connection did not open,
+    /// however many sessions other clients open, close or re-create.
+    Own(Vec<Owned>),
+}
+
+/// How an omitted or explicit `session_id` resolves for one call.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Pick {
+    /// The caller named a session.
+    Explicit(String),
+    /// Use the manager's shared default.
+    Shared,
+    /// The connection's own default, to be checked for liveness.
+    Own(Owned),
+    /// The connection has no default.
+    Nothing,
+}
+
+/// Per-connection default-session bookkeeping. One manager and one browser are
+/// shared by every HTTP client, but each connection tracks its own default so
+/// that two clients that both omit `session_id` do not steer the same tab.
+/// Explicit session ids are unaffected and stay usable from any connection.
+#[derive(Debug, Default)]
+pub struct ConnectionDefault {
+    state: std::sync::Mutex<DefaultSession>,
+}
+
+impl ConnectionDefault {
+    fn lock(&self) -> std::sync::MutexGuard<'_, DefaultSession> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Current state (a snapshot).
+    pub fn current(&self) -> DefaultSession {
+        self.lock().clone()
+    }
+
+    /// Which session a call targets.
+    pub fn pick(&self, explicit: Option<&str>) -> Pick {
+        if let Some(id) = explicit.filter(|s| !s.is_empty()) {
+            return Pick::Explicit(id.to_string());
+        }
+        match &*self.lock() {
+            DefaultSession::Shared => Pick::Shared,
+            DefaultSession::Own(list) => match list.last() {
+                Some(own) => Pick::Own(own.clone()),
+                None => Pick::Nothing,
+            },
+        }
+    }
+
+    /// This connection just opened (or re-opened) session `id`: it becomes the default.
+    pub fn opened(&self, id: &str, uid: u64) {
+        let mut state = self.lock();
+        let mut list = match std::mem::take(&mut *state) {
+            DefaultSession::Own(list) => list,
+            DefaultSession::Shared => Vec::new(),
+        };
+        list.retain(|o| o.id != id);
+        list.push(Owned { id: id.to_string(), uid });
+        *state = DefaultSession::Own(list);
+    }
+
+    /// Session `id` is gone (closed here, closed by another client, or its tab died).
+    /// A connection that owned it falls back to the newest session it still owns,
+    /// or to none. `shared_default` is the manager's shared default from before the
+    /// close: a connection that was following it has lost it too, and is left with
+    /// none rather than inheriting whichever tab the manager picks next.
+    pub fn closed(&self, id: &str, shared_default: Option<&str>) {
+        let mut state = self.lock();
+        match &mut *state {
+            DefaultSession::Own(list) => list.retain(|o| o.id != id),
+            DefaultSession::Shared => {
+                if shared_default == Some(id) {
+                    *state = DefaultSession::Own(Vec::new());
+                }
+            }
+        }
+    }
+
+    /// The default to report to the client: its own, or `shared` while it follows that.
+    pub fn effective(&self, shared: Option<&str>) -> Option<String> {
+        match &*self.lock() {
+            DefaultSession::Shared => shared.map(str::to_string),
+            DefaultSession::Own(list) => list.last().map(|o| o.id.clone()),
+        }
+    }
+}
+
 /// The MCP handler. A new instance is built per connection (HTTP) or per process (stdio).
 pub struct McpSearch {
     shared: Arc<Shared>,
+    default: ConnectionDefault,
     tool_router: ToolRouter<Self>,
 }
 
@@ -46,7 +155,8 @@ fn error_value(message: impl Into<String>, session_id: Option<&str>) -> Value {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct OpenSessionArgs {
-    /// Optional session id; omitted = default session id.
+    /// Optional session id; omitted = a generated id. The opened session becomes
+    /// this connection's default. Pass your own id when several clients share the server.
     pub session_id: Option<String>,
     /// Run Edge headless. Default: MCP_HEADLESS env (false = visible window).
     pub headless: Option<bool>,
@@ -54,13 +164,13 @@ pub struct OpenSessionArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SessionArgs {
-    /// Session id; omitted = the default session.
+    /// Session id; omitted = this connection's default session (the one it last opened).
     pub session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct InteractArgs {
-    /// Session id; omitted = the default session.
+    /// Session id; omitted = this connection's default session (the one it last opened).
     pub session_id: Option<String>,
     /// Steps run in order. Each has an "op": goto, wait_for_selector, wait_ms,
     /// click, fill, type, press, select, hover, scroll, evaluate, content,
@@ -318,7 +428,40 @@ impl McpSearch {
         for def in &shared.api.tools {
             tool_router.add_route(api_route(def));
         }
-        Self { shared, tool_router }
+        Self {
+            shared,
+            default: ConnectionDefault::default(),
+            tool_router,
+        }
+    }
+
+    /// The `session_id` to hand to the browser manager for a call: the explicit id,
+    /// this connection's newest session that is still open, or `None` to use the
+    /// manager's shared default. Stale defaults (closed here, closed by another
+    /// client, or an id since reused by a different tab) are dropped on the way.
+    async fn target_for(&self, explicit: Option<&str>) -> Result<Option<String>, String> {
+        loop {
+            match self.default.pick(explicit) {
+                Pick::Explicit(id) => return Ok(Some(id)),
+                Pick::Shared => return Ok(None),
+                Pick::Nothing => return Err(NO_ACTIVE_SESSION.to_string()),
+                Pick::Own(own) => {
+                    if self.shared.manager.has_session(&own.id, own.uid).await {
+                        return Ok(Some(own.id));
+                    }
+                    self.default.closed(&own.id, None);
+                }
+            }
+        }
+    }
+
+    /// Resolves `session_id` against this connection's default, then fetches the session.
+    async fn session_for(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Arc<crate::browser::Session>, String> {
+        let target = self.target_for(session_id).await?;
+        self.shared.manager.get_session(target.as_deref()).await
     }
 
     /// run_snippet semantics shared by run_snippet and the site-action wrappers.
@@ -337,7 +480,7 @@ impl McpSearch {
                 "snippet": {"site": site, "name": name},
             });
         }
-        let session = match self.shared.manager.get_session(session_id).await {
+        let session = match self.session_for(session_id).await {
             Ok(s) => s,
             Err(err) => return error_value(err, session_id),
         };
@@ -378,6 +521,7 @@ impl McpSearch {
             Ok(s) => s,
             Err(err) => return respond(error_value(err, args.session_id.as_deref())),
         };
+        self.default.opened(&session.session_id, session.uid);
         let st = m.status().await;
         let url = session.page.url().await.ok().flatten().unwrap_or_default();
         respond(json!({
@@ -387,7 +531,8 @@ impl McpSearch {
             "profile_mode": st.profile_mode,
             "profile_dir": st.profile_dir,
             "headless": st.headless,
-            "is_default_session": st.default_session_id.as_deref() == Some(session.session_id.as_str()),
+            // The session this connection's calls use when they omit session_id.
+            "is_default_session": true,
             "storage_dir": session.session_dir.display().to_string(),
         }))
     }
@@ -397,7 +542,7 @@ impl McpSearch {
         &self,
         Parameters(args): Parameters<InteractArgs>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let session = match self.shared.manager.get_session(args.session_id.as_deref()).await {
+        let session = match self.session_for(args.session_id.as_deref()).await {
             Ok(s) => s,
             Err(err) => return respond(error_value(err, args.session_id.as_deref())),
         };
@@ -409,12 +554,27 @@ impl McpSearch {
         &self,
         Parameters(args): Parameters<SessionArgs>,
     ) -> Result<CallToolResponse, ErrorData> {
-        respond(self.shared.manager.close_session(args.session_id.as_deref()).await)
+        // No id and no default of this connection's own: nothing to close.
+        let Ok(target) = self.target_for(args.session_id.as_deref()).await else {
+            return respond(not_found(None));
+        };
+        let shared_before = self.shared.manager.status().await.default_session_id;
+        let mut out = self.shared.manager.close_session(target.as_deref()).await;
+        if out["status"] == "closed" {
+            if let Some(closed) = out["session_id"].as_str() {
+                self.default.closed(closed, shared_before.as_deref());
+            }
+            let shared = out["default_session_id"].as_str().map(str::to_string);
+            out["default_session_id"] = json!(self.default.effective(shared.as_deref()));
+        }
+        respond(out)
     }
 
     #[tool(description = "Lists active browser sessions with URL, interaction count and profile mode.")]
     async fn list_sessions(&self) -> Result<CallToolResponse, ErrorData> {
         let st = self.shared.manager.status().await;
+        // This connection's default; the shared one while it has none of its own.
+        let default_id = self.default.effective(st.default_session_id.as_deref());
         let mut active = Vec::new();
         for sess in &st.sessions {
             let is_closed = sess.is_closed().await;
@@ -428,13 +588,14 @@ impl McpSearch {
                 "url": url,
                 "is_closed": is_closed,
                 "interaction_count": sess.interactions(),
-                "is_default": st.default_session_id.as_deref() == Some(sess.session_id.as_str()),
+                "is_default": default_id.as_deref() == Some(sess.session_id.as_str()),
                 "storage_dir": sess.session_dir.display().to_string(),
             }));
         }
         respond(json!({
             "active_sessions": active,
-            "default_session_id": st.default_session_id,
+            "default_session_id": default_id,
+            "shared_default_session_id": st.default_session_id,
             "profile_mode": st.profile_mode,
             "headless": st.headless,
             "total_active": st.sessions.len(),
@@ -446,10 +607,14 @@ impl McpSearch {
         &self,
         Parameters(args): Parameters<ListArtifactsArgs>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let target = match self.target_for(args.session_id.as_deref()).await {
+            Ok(t) => t,
+            Err(err) => return respond(json!({"status": "error", "error": err, "session_id": null})),
+        };
         respond(
             artifacts::list_artifacts(
                 &self.shared.manager,
-                args.session_id.as_deref(),
+                target.as_deref(),
                 args.max_steps.unwrap_or(50),
             )
             .await,
@@ -461,7 +626,11 @@ impl McpSearch {
         &self,
         Parameters(args): Parameters<SessionArgs>,
     ) -> Result<CallToolResponse, ErrorData> {
-        respond(artifacts::export_artifacts(&self.shared.manager, args.session_id.as_deref()).await)
+        let target = match self.target_for(args.session_id.as_deref()).await {
+            Ok(t) => t,
+            Err(err) => return respond(json!({"status": "error", "error": err, "session_id": null})),
+        };
+        respond(artifacts::export_artifacts(&self.shared.manager, target.as_deref()).await)
     }
 
     #[tool(description = "Lists the reusable site-action snippets with their parameters and defaults.")]
@@ -717,3 +886,99 @@ fn to_map(v: Value) -> Map<String, Value> {
     instructions = "MCP server that drives Microsoft Edge with the user profile, runs step programs (interact) and read-only research/product-search snippets, and records HTML and network traffic to %TEMP%/mcp-network."
 )]
 impl ServerHandler for McpSearch {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn own(id: &str, uid: u64) -> Owned {
+        Owned { id: id.to_string(), uid }
+    }
+
+    #[test]
+    fn explicit_id_always_wins() {
+        let d = ConnectionDefault::default();
+        assert_eq!(d.pick(Some("x")), Pick::Explicit("x".to_string()));
+        d.opened("mine", 1);
+        assert_eq!(d.pick(Some("x")), Pick::Explicit("x".to_string()));
+        d.closed("mine", None);
+        assert_eq!(d.pick(Some("x")), Pick::Explicit("x".to_string()));
+    }
+
+    #[test]
+    fn fresh_connection_uses_the_shared_default() {
+        let d = ConnectionDefault::default();
+        assert_eq!(d.current(), DefaultSession::Shared);
+        assert_eq!(d.pick(None), Pick::Shared);
+        assert_eq!(d.pick(Some("")), Pick::Shared, "an empty id means omitted");
+        assert_eq!(d.effective(Some("shared")), Some("shared".to_string()));
+        assert_eq!(d.effective(None), None);
+    }
+
+    #[test]
+    fn opening_makes_a_connection_default_that_ignores_other_clients() {
+        let a = ConnectionDefault::default();
+        let b = ConnectionDefault::default();
+        a.opened("a", 1);
+        b.opened("b", 2);
+        assert_eq!(a.pick(None), Pick::Own(own("a", 1)));
+        assert_eq!(b.pick(None), Pick::Own(own("b", 2)));
+        // The shared default is whatever opened last; neither connection follows it.
+        assert_eq!(a.effective(Some("b")), Some("a".to_string()));
+        assert_eq!(b.effective(Some("a")), Some("b".to_string()));
+        a.opened("a2", 3);
+        assert_eq!(a.pick(None), Pick::Own(own("a2", 3)));
+        assert_eq!(b.pick(None), Pick::Own(own("b", 2)));
+    }
+
+    #[test]
+    fn closing_the_default_falls_back_to_a_session_it_still_owns() {
+        let d = ConnectionDefault::default();
+        d.opened("a", 1);
+        d.opened("b", 2);
+        d.closed("b", Some("b"));
+        assert_eq!(d.pick(None), Pick::Own(own("a", 1)));
+        // Closing the last one leaves none, never another client's tab.
+        d.closed("a", Some("c"));
+        assert_eq!(d.current(), DefaultSession::Own(vec![]));
+        assert_eq!(d.pick(None), Pick::Nothing);
+        assert_eq!(d.effective(Some("someone-elses")), None);
+        d.opened("a3", 4);
+        assert_eq!(d.pick(None), Pick::Own(own("a3", 4)));
+    }
+
+    #[test]
+    fn closing_a_non_default_session_keeps_the_default() {
+        let d = ConnectionDefault::default();
+        d.opened("a", 1);
+        d.opened("b", 2);
+        d.closed("a", None);
+        assert_eq!(d.pick(None), Pick::Own(own("b", 2)));
+        d.closed("other", None);
+        assert_eq!(d.pick(None), Pick::Own(own("b", 2)));
+    }
+
+    #[test]
+    fn reopening_an_id_replaces_its_uid() {
+        let d = ConnectionDefault::default();
+        d.opened("x", 1);
+        d.opened("y", 2);
+        d.opened("x", 3);
+        assert_eq!(d.pick(None), Pick::Own(own("x", 3)));
+        d.closed("x", None);
+        assert_eq!(d.pick(None), Pick::Own(own("y", 2)));
+    }
+
+    #[test]
+    fn shared_connection_loses_the_shared_default_when_it_closes_it() {
+        // Closing the shared default must not hand the connection whichever tab the
+        // manager promotes next.
+        let d = ConnectionDefault::default();
+        d.closed("b", Some("b"));
+        assert_eq!(d.pick(None), Pick::Nothing);
+        // Closing some other session leaves a fresh connection on the shared default.
+        let fresh = ConnectionDefault::default();
+        fresh.closed("anything", Some("b"));
+        assert_eq!(fresh.current(), DefaultSession::Shared);
+    }
+}

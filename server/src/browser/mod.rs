@@ -37,9 +37,15 @@ use profile::{
 /// Clone folders tried before giving up on a profile copy.
 const CLONE_SLOTS: u32 = 16;
 
+/// Process-unique id source for `Session::uid`.
+static NEXT_SESSION_UID: AtomicU64 = AtomicU64::new(1);
+
 /// One tab driven on behalf of a session id.
 pub struct Session {
     pub session_id: String,
+    /// Unique per opened tab. A session id can be reused after a close; the uid cannot,
+    /// so a connection can tell its own session from a later one that took the same id.
+    pub uid: u64,
     pub session_dir: PathBuf,
     pub page: Page,
     /// Serializes interactions on this tab.
@@ -59,6 +65,7 @@ impl Session {
         let recorder = NetworkRecorder::start(&page, counter.clone()).await?;
         Ok(Arc::new(Session {
             session_id: session_id.to_string(),
+            uid: NEXT_SESSION_UID.fetch_add(1, Ordering::Relaxed),
             session_dir,
             page,
             exec_lock: Mutex::new(()),
@@ -167,7 +174,11 @@ fn spawn_pump(mut handler: Handler) -> JoinHandle<()> {
     tokio::spawn(async move { while handler.next().await.is_some() {} })
 }
 
-fn not_found(session_id: Option<String>) -> Value {
+/// Message returned when a call omits `session_id` and there is no default session.
+pub const NO_ACTIVE_SESSION: &str = "No active browser session found. Please call open_session first.";
+
+/// Response for closing a session that does not exist.
+pub fn not_found(session_id: Option<String>) -> Value {
     json!({
         "status": "not_found",
         "session_id": session_id,
@@ -309,20 +320,33 @@ impl BrowserManager {
         Ok(session)
     }
 
+    /// True when `session_id` is registered and still the same tab (`uid`).
+    pub async fn has_session(&self, session_id: &str, uid: u64) -> bool {
+        self.state
+            .lock()
+            .await
+            .sessions
+            .get(session_id)
+            .is_some_and(|s| s.uid == uid)
+    }
+
     /// The running browser handle, if one is up (used by diagnostics and tests).
     pub async fn browser(&self) -> Option<Arc<Browser>> {
         self.state.lock().await.browser.clone()
     }
 
-    /// Returns the requested session or the default session.
+    /// Returns the requested session or the shared default session (the one
+    /// most recently opened). Connection-aware callers resolve their own
+    /// default first (see `tools::ConnectionDefault`) and pass it explicitly.
     pub async fn get_session(&self, session_id: Option<&str>) -> Result<Arc<Session>, String> {
         let (target, sess, ids) = {
             let st = self.state.lock().await;
             let target = match session_id.filter(|s| !s.is_empty()) {
                 Some(s) => s.to_string(),
-                None => st.default_session_id.clone().ok_or_else(|| {
-                    "No active browser session found. Please call open_session first.".to_string()
-                })?,
+                None => st
+                    .default_session_id
+                    .clone()
+                    .ok_or_else(|| NO_ACTIVE_SESSION.to_string())?,
             };
             let sess = st.sessions.get(&target).cloned();
             let ids: Vec<String> = st.sessions.keys().cloned().collect();

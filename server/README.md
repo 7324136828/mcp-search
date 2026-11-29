@@ -47,6 +47,10 @@ Arguments are forwarded unchanged. Quote any argument that contains `&`, `^`, `|
 
 Bind network transports to localhost unless you add protection. The tools control a browser, and `interact` runs JavaScript in pages.
 
+### Several clients on one HTTP server
+
+All HTTP clients share one Edge; each session is a tab. Each connection has its own default session: the one it last opened. A call that omits `session_id` uses that session and never another client's tab. If that session is closed, the connection falls back to the newest session it still owns, and with none left, omitted-id calls fail until it opens another. A connection that has not opened a session yet follows the shared default (the most recently opened session at that moment); it loses that default if it closes it. Explicit session ids are not owned: any client that knows an id can drive that tab, and there is no authentication. For independent work, open a session with your own `session_id` and pass it on every call. `list_sessions` returns `default_session_id` for the calling connection and `shared_default_session_id` for the server-wide one.
+
 ## Profile modes
 
 The browser manager tries these modes in order when it needs a browser:
@@ -61,7 +65,7 @@ Since Edge 136, a remote-debugging port is ignored on the default profile. This 
 
 | Tool | Purpose |
 | --- | --- |
-| `open_session` | Open a session (tab), optionally with a `session_id` and `headless` flag. The tab starts at about:blank. |
+| `open_session` | Open a session (tab), optionally with a `session_id` and `headless` flag. The tab starts at about:blank. The session becomes this connection's default. |
 | `interact` | Run a steps array on the session page. See the step table in the root README. |
 | `close_session` | Close a session's tab. The browser closes when no sessions remain; an attached browser is only detached. |
 | `list_sessions` | Active sessions with URL, interaction count and profile mode. |
